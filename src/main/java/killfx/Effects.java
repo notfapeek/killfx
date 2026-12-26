@@ -1,7 +1,16 @@
 package killfx;
 
 import net.minecraft.block.Blocks;
+import com.mojang.authlib.GameProfile;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.AbstractClientPlayerEntity;
+import net.minecraft.client.network.OtherClientPlayerEntity;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityType;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.SpawnReason;
+import net.minecraft.entity.player.SkinTextures;
 import net.minecraft.particle.*;
 import net.minecraft.sound.SoundCategory;
 import net.minecraft.sound.SoundEvent;
@@ -15,6 +24,7 @@ public final class Effects {
     private static final List<Fx> ACTIVE = new ArrayList<>();
     private static final Random R = new Random();
     private static int budget;
+    private static int nextId = -1000000;
 
     private static final ParticleEffect ICE = dust(0x9FE8FF, 1f);
     private static final ParticleEffect ICE_CHUNK = new BlockStateParticleEffect(ParticleTypes.BLOCK, Blocks.ICE.getDefaultState());
@@ -35,14 +45,80 @@ public final class Effects {
 
     private static final class Fx {
         int type, age;
+        LivingEntity dummy;
         double x, y, z, h, sin, cos;
         final List<double[]> body = new ArrayList<>(); // {вбок, вверх, вперёд}
     }
 
     public static void clear() { ACTIVE.clear(); }
 
+    /** Манекен: копия жертвы, которую видишь только ты. */
+    private static LivingEntity makeDummy(double x, double y, double z, float yaw) {
+        MinecraftClient c = MinecraftClient.getInstance();
+        LivingEntity src = null;
+        for (Entity e : c.world.getEntities()) {
+            if (e instanceof LivingEntity l && l != c.player && l.isDead() && l.squaredDistanceTo(x, y, z) < 0.01) {
+                src = l;
+                break;
+            }
+        }
+        LivingEntity d;
+        if (src instanceof AbstractClientPlayerEntity p) {
+            SkinTextures skin = p.getSkin();
+            GameProfile profile = new GameProfile(UUID.randomUUID(), "", p.getGameProfile().properties());
+            d = new OtherClientPlayerEntity(c.world, profile) {
+                @Override
+                public SkinTextures getSkin() { return skin; }
+            };
+        } else {
+            EntityType<?> type = src == null ? EntityType.ZOMBIE : src.getType();
+            if (!(type.create(c.world, SpawnReason.COMMAND) instanceof LivingEntity l)) return null;
+            d = l;
+        }
+        if (src != null) {
+            for (EquipmentSlot slot : EquipmentSlot.values()) d.equipStack(slot, src.getEquippedStack(slot).copy());
+        }
+        d.setId(nextId--);
+        d.refreshPositionAndAngles(x, y, z, yaw, 0);
+        turn(d, yaw);
+        d.setNoGravity(true);
+        d.setSilent(true);
+        c.world.addEntity(d);
+        return d;
+    }
+
+    private static void turn(LivingEntity d, float yaw) {
+        d.setYaw(yaw);
+        d.bodyYaw = yaw;
+        d.headYaw = yaw;
+    }
+
+    private static void removeDummy(Fx f) {
+        MinecraftClient c = MinecraftClient.getInstance();
+        if (f.dummy != null && c.world != null) c.world.removeEntity(f.dummy.getId(), Entity.RemovalReason.DISCARDED);
+        f.dummy = null;
+    }
+
+    private static void moveDummy(Fx f) {
+        if (f.dummy == null) return;
+        int end = switch (f.type) { case 1 -> 25; case 2 -> 30; case 3 -> 15; case 4 -> 40; case 5 -> 58; default -> 48; };
+        if (f.age >= end) { removeDummy(f); return; }
+        double up = 0;
+        if (f.type == 4) {
+            double k = Math.max(0, (f.age - 10) / 30.0);
+            up = (f.h + 0.6 - f.h * 0.5) * k;
+            turn(f.dummy, f.dummy.getYaw() + (float) (k * 60));
+        } else if (f.type == 5) {
+            up = -Math.max(0, f.age - 24) / 30.0 * (f.h + 0.3);
+        } else if (f.type == 6) {
+            double k = Math.max(0, (f.age - 18) / 30.0);
+            up = (f.h + 1.2 - f.h * 0.5) * k * k;
+        }
+        f.dummy.setPosition(f.x, f.y + up, f.z);
+    }
+
     public static void start(int type, double x, double y, double z, float yaw, float height) {
-        if (ACTIVE.size() >= 6) ACTIVE.remove(0);
+        if (ACTIVE.size() >= 6) removeDummy(ACTIVE.remove(0));
         Fx f = new Fx();
         f.type = type == 0 ? 1 + R.nextInt(6) : type;
         f.x = x; f.y = y; f.z = z;
@@ -58,6 +134,7 @@ public final class Effects {
             else              { s = (R.nextBoolean() ? 0.07 : -0.07) + rnd(0.05); u = R.nextDouble() * 0.38; } // ноги
             f.body.add(new double[]{s * f.h, u * f.h, rnd(0.07) * f.h});
         }
+        f.dummy = makeDummy(x, y, z, yaw);
         ACTIVE.add(f);
     }
 
@@ -65,6 +142,7 @@ public final class Effects {
         budget = new int[]{200, 400, 700}[KillFxMod.quality]; // лимит частиц за тик
         for (Iterator<Fx> it = ACTIVE.iterator(); it.hasNext(); ) {
             Fx f = it.next();
+            moveDummy(f);
             switch (f.type) {
                 case 1 -> ice(c, f);
                 case 2 -> fire(c, f);
@@ -73,7 +151,7 @@ public final class Effects {
                 case 5 -> katana(c, f);
                 default -> eye(c, f);
             }
-            if (++f.age > 60) it.remove();
+            if (++f.age > 60) { removeDummy(f); it.remove(); }
         }
     }
 
@@ -229,7 +307,7 @@ public final class Effects {
     }
 
     private static void statue(MinecraftClient c, Fx f, ParticleEffect e, int step) {
-        for (int i = 0; i < f.body.size(); i += step) {
+        for (int i = 0; i < f.body.size(); i += f.dummy != null ? 3 : step) {
             double[] p = f.body.get(i);
             add(c, f, e, p[0], p[1], p[2], 0, 0, 0);
         }
@@ -238,6 +316,7 @@ public final class Effects {
     /** side / up / fwd: координаты относительно жертвы с учётом поворота. */
     private static void add(MinecraftClient c, Fx f, ParticleEffect e, double side, double up, double fwd,
                             double vx, double vy, double vz) {
+        if (e == BODY && f.dummy != null) return;
         world(c, e, f.x - f.cos * side - f.sin * fwd, f.y + up, f.z - f.sin * side + f.cos * fwd, vx, vy, vz);
     }
 
