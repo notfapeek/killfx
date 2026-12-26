@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "killfx",
+  "version": "1.0.0",
+  "name": "Kill Effects",
+  "environment": "client",
+  "entrypoints": { "client": ["killfx.KillFxMod"] },
+  "depends": { "minecraft": "1.21.11", "fabricloader": ">=0.18.0", "fabric-api": "*", "java": ">=21" }
+}
