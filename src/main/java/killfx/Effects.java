@@ -12,6 +12,10 @@ import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.SpawnReason;
 import net.minecraft.entity.attribute.EntityAttributeInstance;
 import net.minecraft.entity.attribute.EntityAttributes;
+import net.minecraft.entity.decoration.ArmorStandEntity;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
 import net.minecraft.entity.player.SkinTextures;
 import net.minecraft.particle.*;
 import net.minecraft.sound.SoundCategory;
@@ -49,6 +53,8 @@ public final class Effects {
         int type, age;
         LivingEntity dummy, src;
         final List<LivingEntity> pieces = new ArrayList<>();
+        final List<LivingEntity> chunks = new ArrayList<>();
+        LivingEntity prop;
         double x, y, z, h, sin, cos;
         final List<double[]> body = new ArrayList<>(); // {вбок, вверх, вперёд}
     }
@@ -141,15 +147,6 @@ public final class Effects {
             ParticleEffect e = f.type == 1 ? ICE_CHUNK : f.type == 2 ? ParticleTypes.LAVA : MEAT;
             for (int i = 0; i < 40; i++) add(c, f, e, rnd(0.6), mid + rnd(0.6), rnd(0.6), rnd(2), rnd(2), rnd(2));
         }
-        // куски тела: маленькие копии разлетаются в стороны
-        if (f.type == 3 && f.age == 15) {
-            for (int i = 0; i < 5; i++) {
-                LivingEntity piece = makeDummy(f.src, f.x, f.y + mid, f.z, i * 72);
-                if (piece == null) continue;
-                scale(piece, 0.3);
-                f.pieces.add(piece);
-            }
-        }
         if (!f.pieces.isEmpty()) {
             double t = f.age - 15;
             if (t > 35) { removePieces(f); return; }
@@ -162,6 +159,83 @@ public final class Effects {
                 piece.deathTime = (int) Math.min(20, t);
                 world(c, CHERRY, piece.getX(), piece.getY() + 0.2, piece.getZ(), 0, 0, 0);
             }
+        }
+    }
+
+    /** Предмет в воздухе (на невидимой стойке): виден даже без частиц. */
+    private static LivingEntity item(MinecraftClient c, Item item, double x, double y, double z, double size) {
+        ArmorStandEntity a = new ArmorStandEntity(c.world, x, y - 1.7 * size, z);
+        a.setInvisible(true);
+        a.setNoGravity(true);
+        a.equipStack(EquipmentSlot.HEAD, new ItemStack(item));
+        scale(a, size);
+        a.setId(nextId--);
+        c.world.addEntity(a);
+        return a;
+    }
+
+    private static void place(LivingEntity a, double x, double y, double z, double size, float yaw) {
+        scale(a, size);
+        a.setPosition(x, y - 1.7 * size, z);
+        turn(a, yaw);
+    }
+
+    private static void removeProps(Fx f) {
+        MinecraftClient c = MinecraftClient.getInstance();
+        if (c.world != null) {
+            for (LivingEntity a : f.chunks) c.world.removeEntity(a.getId(), Entity.RemovalReason.DISCARDED);
+            if (f.prop != null) c.world.removeEntity(f.prop.getId(), Entity.RemovalReason.DISCARDED);
+        }
+        f.chunks.clear();
+        f.prop = null;
+    }
+
+    /** Осколки, пепел, куски, чёрная дыра, меч и глаз. */
+    private static void props(MinecraftClient c, Fx f) {
+        int burst = switch (f.type) { case 1 -> 25; case 2 -> 30; case 3 -> 15; default -> -1; };
+        double mid = f.h * 0.5 + 0.7;
+        if (f.age == burst) {
+            Item item = f.type == 1 ? Items.ICE : f.type == 2 ? Items.GRAY_CONCRETE_POWDER : Items.NETHER_WART_BLOCK;
+            for (int i = 0; i < 12; i++) {
+                Item part = item;
+                if (f.type == 3) {
+                    // голова, мясо, кости и кровавые куски
+                    EntityType<?> t = f.src == null ? EntityType.ZOMBIE : f.src.getType();
+                    Item head = t == EntityType.ZOMBIE ? Items.ZOMBIE_HEAD
+                            : t == EntityType.SKELETON ? Items.SKELETON_SKULL
+                            : t == EntityType.CREEPER ? Items.CREEPER_HEAD : Items.PLAYER_HEAD;
+                    part = i == 0 ? head : i % 3 == 0 ? Items.BONE : i % 3 == 1 ? Items.BEEF : Items.NETHER_WART_BLOCK;
+                }
+                f.chunks.add(item(c, part, f.x, f.y + mid, f.z, f.type == 3 && i == 0 ? 0.9 : f.type == 3 ? 0.5 : 0.3));
+            }
+        }
+        if (!f.chunks.isEmpty()) {
+            double t = f.age - burst;
+            for (int i = 0; i < f.chunks.size(); i++) {
+                double a = i * 2.4, r = Math.min(t, 14) * (0.05 + 0.012 * (i % 5));
+                double up = Math.max(0.05, mid + (i % 4) * 0.3 - 0.45 + t * 0.08 - t * t * 0.01);
+                double size = f.type == 2 ? 0.22 : f.type == 3 ? (i == 0 ? 0.9 : 0.5) : 0.3;
+                place(f.chunks.get(i), f.x + Math.cos(a) * r, f.y + up, f.z + Math.sin(a) * r, size, (float) (i * 40 + t * 9));
+            }
+        }
+        if (f.type < 4) return;
+        if (f.age == 0) {
+            Item item = f.type == 4 ? Items.BLACK_CONCRETE : f.type == 5 ? Items.IRON_SWORD : Items.ENDER_EYE;
+            f.prop = item(c, item, f.x, f.y - 3, f.z, 0.1);
+        }
+        if (f.prop == null) return;
+        if (f.age >= 56) { removeProps(f); return; }
+        double grow = Math.min(1, f.age / 10.0) * Math.min(1, (56 - f.age) / 10.0);
+        if (f.type == 4) {
+            place(f.prop, f.x, f.y + f.h + 0.6, f.z, 1.1 * grow, f.age * 18);
+        } else if (f.type == 6) {
+            float yaw = c.player == null ? 0 : c.player.getYaw() + 180;
+            place(f.prop, f.x, f.y + f.h + 1.2, f.z, 1.6 * grow, yaw);
+        } else {
+            double fwd = Math.min(0.1, -2.5 + f.age * 0.3);
+            double down = Math.max(0, f.age - 24) / 30.0 * (f.h + 0.3);
+            float yaw = (float) Math.toDegrees(Math.atan2(f.sin, f.cos)) + 90;
+            place(f.prop, f.x - f.sin * fwd, f.y + f.h * 0.55 - down, f.z + f.cos * fwd, 1.0, yaw);
         }
     }
 
@@ -196,6 +270,7 @@ public final class Effects {
             Fx old = ACTIVE.remove(0);
             removeDummy(old);
             removePieces(old);
+            removeProps(old);
         }
         Fx f = new Fx();
         f.type = type == 0 ? 1 + R.nextInt(6) : type;
@@ -223,6 +298,7 @@ public final class Effects {
             Fx f = it.next();
             moveDummy(f);
             animate(c, f);
+            props(c, f);
             switch (f.type) {
                 case 1 -> ice(c, f);
                 case 2 -> fire(c, f);
@@ -231,7 +307,7 @@ public final class Effects {
                 case 5 -> katana(c, f);
                 default -> eye(c, f);
             }
-            if (++f.age > 60) { removeDummy(f); removePieces(f); it.remove(); }
+            if (++f.age > 60) { removeDummy(f); removePieces(f); removeProps(f); it.remove(); }
         }
     }
 
@@ -402,7 +478,7 @@ public final class Effects {
 
     private static void world(MinecraftClient c, ParticleEffect e, double x, double y, double z,
                               double vx, double vy, double vz) {
-        if (budget-- > 0) c.world.addParticleClient(e, x, y, z, vx, vy, vz);
+        if (KillFxMod.particles && budget-- > 0) c.world.addParticleClient(e, true, true, x, y, z, vx, vy, vz);
     }
 
     private static void sound(MinecraftClient c, Fx f, SoundEvent s, float pitch) {
