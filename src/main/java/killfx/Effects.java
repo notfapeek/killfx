@@ -10,6 +10,8 @@ import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.SpawnReason;
+import net.minecraft.entity.attribute.EntityAttributeInstance;
+import net.minecraft.entity.attribute.EntityAttributes;
 import net.minecraft.entity.player.SkinTextures;
 import net.minecraft.particle.*;
 import net.minecraft.sound.SoundCategory;
@@ -45,7 +47,8 @@ public final class Effects {
 
     private static final class Fx {
         int type, age;
-        LivingEntity dummy;
+        LivingEntity dummy, src;
+        final List<LivingEntity> pieces = new ArrayList<>();
         double x, y, z, h, sin, cos;
         final List<double[]> body = new ArrayList<>(); // {вбок, вверх, вперёд}
     }
@@ -53,15 +56,8 @@ public final class Effects {
     public static void clear() { ACTIVE.clear(); }
 
     /** Манекен: копия жертвы, которую видишь только ты. */
-    private static LivingEntity makeDummy(double x, double y, double z, float yaw) {
+    private static LivingEntity makeDummy(LivingEntity src, double x, double y, double z, float yaw) {
         MinecraftClient c = MinecraftClient.getInstance();
-        LivingEntity src = null;
-        for (Entity e : c.world.getEntities()) {
-            if (e instanceof LivingEntity l && l != c.player && l.isDead() && l.squaredDistanceTo(x, y, z) < 0.01) {
-                src = l;
-                break;
-            }
-        }
         LivingEntity d;
         if (src instanceof AbstractClientPlayerEntity p) {
             SkinTextures skin = p.getSkin();
@@ -99,12 +95,86 @@ public final class Effects {
         f.dummy = null;
     }
 
+    private static void scale(LivingEntity d, double value) {
+        EntityAttributeInstance a = d.getAttributeInstance(EntityAttributes.SCALE);
+        if (a != null) a.setBaseValue(Math.max(0.07, value));
+    }
+
+    private static void removePieces(Fx f) {
+        MinecraftClient c = MinecraftClient.getInstance();
+        if (c.world != null) {
+            for (LivingEntity d : f.pieces) c.world.removeEntity(d.getId(), Entity.RemovalReason.DISCARDED);
+        }
+        f.pieces.clear();
+    }
+
+    /** Анимации манекена и взрывы частиц. */
+    private static void animate(MinecraftClient c, Fx f) {
+        LivingEntity d = f.dummy;
+        double mid = f.h * 0.5 + 0.7;
+        if (d != null) {
+            switch (f.type) {
+                case 1 -> { // дрожит от холода и заваливается
+                    d.setPosition(d.getX() + rnd(0.03), d.getY(), d.getZ() + rnd(0.03));
+                    d.deathTime = Math.max(0, f.age - 17);
+                }
+                case 2 -> { // горит и сжимается в пепел
+                    d.setOnFire(true);
+                    d.hurtTime = 10;
+                    scale(d, 1 - Math.max(0, f.age - 18) / 14.0);
+                }
+                case 3 -> d.hurtTime = 10; // краснеет
+                case 4 -> { // крутится и уменьшается в дыре
+                    d.deathTime = Math.min(10, f.age / 3);
+                    scale(d, 1 - Math.max(0, f.age - 15) / 27.0);
+                }
+                case 5 -> { // удар, затем падает
+                    if (f.age >= 9 && f.age < 19) d.hurtTime = 10;
+                    d.deathTime = Math.max(0, Math.min(14, f.age - 14));
+                }
+                default -> scale(d, 1 - Math.max(0, f.age - 30) / 20.0);
+            }
+        }
+        // вспышка в момент разрушения
+        if (f.type == 1 && f.age == 25 || f.type == 2 && f.age == 30 || f.type == 3 && f.age == 15) {
+            add(c, f, ParticleTypes.EXPLOSION, 0, mid, 0, 0, 0, 0);
+            ParticleEffect e = f.type == 1 ? ICE_CHUNK : f.type == 2 ? ParticleTypes.LAVA : MEAT;
+            for (int i = 0; i < 40; i++) add(c, f, e, rnd(0.6), mid + rnd(0.6), rnd(0.6), rnd(2), rnd(2), rnd(2));
+        }
+        // куски тела: маленькие копии разлетаются в стороны
+        if (f.type == 3 && f.age == 15) {
+            for (int i = 0; i < 5; i++) {
+                LivingEntity piece = makeDummy(f.src, f.x, f.y + mid, f.z, i * 72);
+                if (piece == null) continue;
+                scale(piece, 0.3);
+                f.pieces.add(piece);
+            }
+        }
+        if (!f.pieces.isEmpty()) {
+            double t = f.age - 15;
+            if (t > 35) { removePieces(f); return; }
+            for (int i = 0; i < f.pieces.size(); i++) {
+                LivingEntity piece = f.pieces.get(i);
+                double a = i * Math.PI * 2 / f.pieces.size(), r = Math.min(t, 16) * 0.11;
+                double up = Math.max(0, mid + t * 0.14 - t * t * 0.012);
+                piece.setPosition(f.x + Math.cos(a) * r, f.y + up, f.z + Math.sin(a) * r);
+                piece.hurtTime = 10;
+                piece.deathTime = (int) Math.min(20, t);
+                world(c, CHERRY, piece.getX(), piece.getY() + 0.2, piece.getZ(), 0, 0, 0);
+            }
+        }
+    }
+
     private static void moveDummy(Fx f) {
         if (f.dummy == null) return;
         int end = switch (f.type) { case 1 -> 25; case 2 -> 30; case 3 -> 15; case 4 -> 40; case 5 -> 58; default -> 48; };
         if (f.age >= end) { removeDummy(f); return; }
         double up = 0;
-        if (f.type == 4) {
+        if (f.type <= 3) {
+            // как в видео: жертва всплывает вверх и только потом разрушается
+            up = Math.min(1.0, f.age / (double) end) * 0.7;
+            if (f.type == 3) turn(f.dummy, f.dummy.getYaw() + 12);
+        } else if (f.type == 4) {
             double k = Math.max(0, (f.age - 10) / 30.0);
             up = (f.h + 0.6 - f.h * 0.5) * k;
             turn(f.dummy, f.dummy.getYaw() + (float) (k * 60));
@@ -118,7 +188,15 @@ public final class Effects {
     }
 
     public static void start(int type, double x, double y, double z, float yaw, float height) {
-        if (ACTIVE.size() >= 6) removeDummy(ACTIVE.remove(0));
+        start(type, x, y, z, yaw, height, null);
+    }
+
+    public static void start(int type, double x, double y, double z, float yaw, float height, LivingEntity src) {
+        if (ACTIVE.size() >= 6) {
+            Fx old = ACTIVE.remove(0);
+            removeDummy(old);
+            removePieces(old);
+        }
         Fx f = new Fx();
         f.type = type == 0 ? 1 + R.nextInt(6) : type;
         f.x = x; f.y = y; f.z = z;
@@ -134,7 +212,8 @@ public final class Effects {
             else              { s = (R.nextBoolean() ? 0.07 : -0.07) + rnd(0.05); u = R.nextDouble() * 0.38; } // ноги
             f.body.add(new double[]{s * f.h, u * f.h, rnd(0.07) * f.h});
         }
-        f.dummy = makeDummy(x, y, z, yaw);
+        f.src = src;
+        f.dummy = makeDummy(src, x, y, z, yaw);
         ACTIVE.add(f);
     }
 
@@ -143,6 +222,7 @@ public final class Effects {
         for (Iterator<Fx> it = ACTIVE.iterator(); it.hasNext(); ) {
             Fx f = it.next();
             moveDummy(f);
+            animate(c, f);
             switch (f.type) {
                 case 1 -> ice(c, f);
                 case 2 -> fire(c, f);
@@ -151,7 +231,7 @@ public final class Effects {
                 case 5 -> katana(c, f);
                 default -> eye(c, f);
             }
-            if (++f.age > 60) { removeDummy(f); it.remove(); }
+            if (++f.age > 60) { removeDummy(f); removePieces(f); it.remove(); }
         }
     }
 

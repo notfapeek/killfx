@@ -28,7 +28,8 @@ public class MenuScreen extends Screen {
             Effects.start(KillFxMod.effect, p.getX() + look.x / len * 4, p.getY(), p.getZ() + look.z / len * 4, p.getYaw(), 1.8f);
             close();
         });
-        button(6, () -> "Готово", this::close);
+        button(6, () -> "Частицы: " + onOff(KillFxMod.particles), () -> KillFxMod.particles = !KillFxMod.particles);
+        button(7, () -> "Готово", this::close);
     }
 
     private void button(int row, Supplier<String> label, Runnable action) {
